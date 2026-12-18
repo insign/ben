@@ -1,0 +1,87 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            asset: ben-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: ben-linux-aarch64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            asset: ben-macos-arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: ben-macos-x86_64
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build portable binary
+        run: |
+          rustup target add "$TARGET"
+          cargo build --locked --release --target "$TARGET"
+          mkdir -p dist
+          cp "target/$TARGET/release/ben" "dist/$ASSET"
+      - name: Inspect binary
+        run: |
+          info=$(file "dist/$ASSET")
+          printf '%s\n' "$info"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            grep -Eq 'statically linked|static-pie linked' <<< "$info"
+          fi
+      - name: Smoke test
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          timeout 5m "./dist/$ASSET" | tee smoke.log
+          grep -q 'build=portable' smoke.log
+          grep -Fx 'Self-tests: PASS 8/8' smoke.log
+          grep -q '^Validity : VALID ' smoke.log
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum ben-linux-x86_64 ben-linux-aarch64 ben-macos-arm64 ben-macos-x86_64 > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            ben-linux-x86_64 ben-linux-aarch64 ben-macos-arm64 ben-macos-x86_64 SHA256SUMS
