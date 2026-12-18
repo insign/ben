@@ -2,9 +2,15 @@
 name = "ben"
 version = "1.0.0"
 edition = "2024"
+rust-version = "1.88"
+description = "A portable CPU benchmark for Linux, macOS, and Windows"
+license = "AGPL-3.0-only"
+repository = "https://github.com/insign/ben"
+readme = "README.md"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+strip = true

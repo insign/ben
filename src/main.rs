@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 
-#[cfg(not(unix))]
-compile_error!("Unix only");
+#[cfg(not(any(unix, windows)))]
+compile_error!("ben supports Unix and Windows only");
 
+#[cfg(unix)]
+use std::fs;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::{
-    env, fs,
+    env,
     hint::black_box,
     io::{self, Write},
     process::{Command, ExitCode},
@@ -786,6 +790,7 @@ fn measure_multi(workers: usize) -> io::Result<[Multi; TEST_COUNT]> {
     })
 }
 
+#[cfg(unix)]
 fn command_text(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program)
         .args(args)
@@ -798,6 +803,7 @@ fn command_text(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+#[cfg(unix)]
 fn uname() -> String {
     if let Some(system) = command_text("uname", &["-snrm"]) {
         return system;
@@ -817,6 +823,7 @@ fn uname() -> String {
     format!("{os} {}", kernel_version.as_deref().unwrap_or("unknown"))
 }
 
+#[cfg(unix)]
 fn cpu_model() -> String {
     let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let (mut hardware, mut part) = (None, None);
@@ -862,6 +869,64 @@ fn cpu_model() -> String {
     } else {
         "unknown".to_owned()
     }
+}
+
+#[cfg(windows)]
+fn windows_command(program: &str, args: &[&str]) -> Option<String> {
+    let system_root = PathBuf::from(env::var_os("SystemRoot")?);
+    if !system_root.is_absolute() {
+        return None;
+    }
+    let output = Command::new(system_root.join("System32").join(program))
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(windows)]
+fn uname() -> String {
+    let version = windows_command("cmd.exe", &["/d", "/c", "ver"])
+        .and_then(|text| first_nonempty_line(&text));
+    format!(
+        "{} {}",
+        version.as_deref().unwrap_or("Windows"),
+        env::consts::ARCH
+    )
+}
+
+#[cfg(windows)]
+fn first_nonempty_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+#[cfg(windows)]
+fn cpu_model() -> String {
+    let model = windows_command(
+        "reg.exe",
+        &[
+            "query",
+            r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            "/v",
+            "ProcessorNameString",
+        ],
+    )
+    .and_then(|text| {
+        text.lines().find_map(|line| {
+            let (name, value) = line.split_once("REG_SZ")?;
+            let value = value.trim();
+            (name.trim() == "ProcessorNameString" && !value.is_empty()).then(|| value.to_owned())
+        })
+    });
+    model
+        .or_else(|| first_nonempty_line(&env::var("PROCESSOR_IDENTIFIER").ok()?))
+        .unwrap_or_else(|| env::consts::ARCH.to_owned())
 }
 
 fn print_header(out: &mut impl Write, workers: usize) -> io::Result<()> {

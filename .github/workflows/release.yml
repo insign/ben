@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+
 jobs:
   build:
     runs-on: ${{ matrix.runner }}
@@ -29,9 +32,14 @@ jobs:
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             asset: ben-macos-x86_64
-    defaults:
-      run:
-        shell: bash
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: ben-windows-x86_64.exe
+            machine: '8664'
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: ben-windows-arm64.exe
+            machine: 'AA64'
     env:
       TARGET: ${{ matrix.target }}
       ASSET: ${{ matrix.asset }}
@@ -39,26 +47,177 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build portable binary
+      - name: Validate release tag
+        if: matrix.runner == 'ubuntu-24.04' && startsWith(github.ref, 'refs/tags/')
+        shell: bash
         run: |
-          rustup target add "$TARGET"
-          cargo build --locked --release --target "$TARGET"
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml)
+          if [[ "${GITHUB_REF_NAME%%-*}" != "v$version" ]]; then
+            echo "Release tag $GITHUB_REF_NAME does not match package version $version" >&2
+            exit 1
+          fi
+      - name: Check minimum supported Rust version
+        if: matrix.runner == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          cargo +1.88.0 check --locked
+      - name: Build portable Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          cargo +"$RUST_TOOLCHAIN" build --locked --release --target "$TARGET"
           mkdir -p dist
           cp "target/$TARGET/release/ben" "dist/$ASSET"
-      - name: Inspect binary
+      - name: Build portable Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'rustup failed' }
+          cargo "+$env:RUST_TOOLCHAIN" build --locked --release --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item "target/$env:TARGET/release/ben.exe" "dist/$env:ASSET"
+      - name: Inspect Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           info=$(file "dist/$ASSET")
           printf '%s\n' "$info"
           if [[ "$RUNNER_OS" == Linux ]]; then
             grep -Eq 'statically linked|static-pie linked' <<< "$info"
           fi
-      - name: Smoke test
-        if: matrix.target == 'x86_64-unknown-linux-musl'
+      - name: Inspect Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (!(Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'vswhere unavailable' }
+          $candidates = & $vswhere -products '*' -find 'VC\Tools\MSVC\*\bin\Host*\*\dumpbin.exe'
+          if ($LASTEXITCODE -ne 0 -or !$candidates) { throw 'vswhere did not find dumpbin' }
+          $preferred = if ($env:RUNNER_ARCH -eq 'ARM64') { '\HostARM64\arm64\dumpbin.exe' } else { '\HostX64\x64\dumpbin.exe' }
+          $candidates = $candidates | Sort-Object -Stable -Descending { $_.EndsWith($preferred, [StringComparison]::OrdinalIgnoreCase) }
+          $info = $null
+          foreach ($dumpbin in $candidates) {
+            try {
+              $output = & $dumpbin /headers /dependents "dist/$env:ASSET"
+              if ($LASTEXITCODE -eq 0) {
+                $info = $output
+                break
+              }
+            } catch {
+              Write-Host "Could not run ${dumpbin}: $_"
+            }
+          }
+          if (!$info) { throw 'No dumpbin could inspect the binary' }
+          $info | Write-Output
+          if (!($info -match "^\s*$env:MACHINE machine\b")) { throw 'Unexpected PE machine' }
+          if ($info -match '^\s*(VCRUNTIME|MSVCP)\S*\.dll\s*$') { throw 'Dynamic VC++ runtime import' }
+      - name: Smoke test Linux
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
           timeout 5m "./dist/$ASSET" | tee smoke.log
           grep -q 'build=portable' smoke.log
           grep -Fx 'Self-tests: PASS 8/8' smoke.log
           grep -q '^Validity : VALID ' smoke.log
+      - name: Smoke test Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "./dist/$env:ASSET" | Tee-Object -Variable output
+          if ($LASTEXITCODE -ne 0) { throw "ben failed with exit code $LASTEXITCODE" }
+          foreach ($line in 'build=portable$', '^Self-tests: PASS 8/8$', '^Validity : VALID ', '^System  : \S', '^CPU     : \S') {
+            if (!($output -cmatch $line)) { throw "Missing output: $line" }
+          }
+      - name: Test POSIX installer with release fixtures
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          sh -n install.sh
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            shellcheck install.sh
+            hash=(sha256sum)
+            platform_tools=(sha256sum)
+          else
+            hash=(shasum -a 256)
+            platform_tools=(shasum sysctl)
+          fi
+          fixture=$(mktemp -d "${TMPDIR:-/tmp}/ben-fixture.XXXXXXXX")
+          trap 'rm -rf "$fixture"' EXIT
+          mkdir "$fixture/tools" "$fixture/assets"
+          cp "dist/$ASSET" "$fixture/assets/"
+          (cd "$fixture/assets" && "${hash[@]}" "$ASSET" > SHA256SUMS)
+          # Isolate PATH so the reinstall uses wget rather than the real curl.
+          for tool in awk chmod grep mkdir mktemp mv rm uname "${platform_tools[@]}"; do
+            ln -s "$(command -v "$tool")" "$fixture/tools/$tool"
+          done
+          cat > "$fixture/tools/curl" <<'SH'
+          #!/bin/sh
+          while [ "$1" != -o ]; do shift; done
+          /bin/cp "$FIXTURE_ASSETS/${3##*/}" "$2"
+          SH
+          cat > "$fixture/tools/wget" <<'SH'
+          #!/bin/sh
+          [ "$#" -eq 4 ] && [ "$1" = -q ] && [ "$2" = -O ] || exit 2
+          /bin/cp "$FIXTURE_ASSETS/${4##*/}" "$3"
+          SH
+          chmod +x "$fixture/tools/curl" "$fixture/tools/wget"
+          export FIXTURE_ASSETS="$fixture/assets" BEN_INSTALL_DIR="$fixture/install dir" BEN_VERSION=v1.0.0
+          PATH="$fixture/tools" /bin/sh < install.sh
+          test -x "$BEN_INSTALL_DIR/ben"
+          cmp "dist/$ASSET" "$BEN_INSTALL_DIR/ben"
+          rm "$fixture/tools/curl"
+          printf 'old executable\n' > "$BEN_INSTALL_DIR/ben"
+          PATH="$fixture/tools" /bin/sh < install.sh
+          cmp "dist/$ASSET" "$BEN_INSTALL_DIR/ben"
+          printf '%064d  %s\n' 0 "$ASSET" > "$FIXTURE_ASSETS/SHA256SUMS"
+          if PATH="$fixture/tools" /bin/sh < install.sh 2>"$fixture/error"; then
+            echo 'Installer accepted a bad checksum' >&2
+            exit 1
+          fi
+          grep -F 'checksum mismatch' "$fixture/error"
+          cmp "dist/$ASSET" "$BEN_INSTALL_DIR/ben"
+          test -z "$(find "$BEN_INSTALL_DIR" -name '.ben-install.*' -print)"
+      - name: Parse installer with Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            "$PWD/install.ps1", [ref]$null, [ref]$parseErrors
+          )
+          if ($parseErrors) { throw ($parseErrors | Out-String) }
+      - name: Parse and analyze installer with PowerShell 7
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            "$PWD/install.ps1", [ref]$null, [ref]$parseErrors
+          )
+          if ($parseErrors) { throw ($parseErrors | Out-String) }
+          if (!(Get-Module -ListAvailable PSScriptAnalyzer)) {
+            $policy = (Get-PSRepository -Name PSGallery).InstallationPolicy
+            try {
+              Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+              Install-Module PSScriptAnalyzer -Repository PSGallery -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+            } finally {
+              Set-PSRepository -Name PSGallery -InstallationPolicy $policy
+            }
+          }
+          $issues = Invoke-ScriptAnalyzer -Path install.ps1 -Severity Error
+          if ($issues) { throw ($issues | Out-String) }
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         with:
@@ -81,7 +240,83 @@ jobs:
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          sha256sum ben-linux-x86_64 ben-linux-aarch64 ben-macos-arm64 ben-macos-x86_64 > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            ben-linux-x86_64 ben-linux-aarch64 ben-macos-arm64 ben-macos-x86_64 SHA256SUMS
+          assets=(ben-linux-x86_64 ben-linux-aarch64 ben-macos-x86_64 ben-macos-arm64
+                  ben-windows-x86_64.exe ben-windows-arm64.exe)
+          sha256sum "${assets[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+              "${assets[@]}" SHA256SUMS
+          else
+            flags=(--verify-tag --generate-notes)
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
+              "${assets[@]}" SHA256SUMS
+          fi
+
+  verify-installers:
+    # Prerelease tags are intentionally outside the installers' vX.Y.Z selector.
+    if: github.repository == 'insign/ben' && !contains(github.ref_name, '-')
+    needs: release
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
+    steps:
+      - name: Verify published Unix installer
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          export BEN_VERSION="$GITHUB_REF_NAME" BEN_INSTALL_DIR="$RUNNER_TEMP/ben-install"
+          curl -fsSL "https://raw.githubusercontent.com/insign/ben/${GITHUB_REF_NAME}/install.sh" | sh
+          "$BEN_INSTALL_DIR/ben" > installed.log &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :' EXIT
+          for ((i = 0; i < 30; i++)); do
+            if grep -q '^Runtime : .*build=portable$' installed.log &&
+               grep -Fxq 'Self-tests: PASS 8/8' installed.log; then
+              grep '^CPU Benchmark ' installed.log
+              exit 0
+            fi
+            sleep 1
+          done
+          cat installed.log
+          exit 1
+      - name: Verify published Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:BEN_VERSION = $env:GITHUB_REF_NAME
+          $env:BEN_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'ben-install'
+          $installer = Invoke-RestMethod "https://raw.githubusercontent.com/insign/ben/$env:GITHUB_REF_NAME/install.ps1"
+          $installer | Invoke-Expression
+          $installer | Invoke-Expression
+          $userPath = (Get-ItemProperty -LiteralPath 'HKCU:\Environment' -Name Path).Path
+          $entries = @($userPath -split ';' | Where-Object {
+            $_.Trim().Trim('"').Replace('/', '\').TrimEnd('\') -eq $env:BEN_INSTALL_DIR
+          })
+          if ($entries.Count -ne 1) { throw 'Expected exactly one install directory entry in the user PATH' }
+          $exe = Join-Path $env:BEN_INSTALL_DIR 'ben.exe'
+          if ((Get-Command ben.exe).Path -ne $exe) { throw 'ben.exe was not added to PATH' }
+          $process = Start-Process -FilePath $exe -NoNewWindow -RedirectStandardOutput installed.log -PassThru
+          try {
+            for ($i = 0; $i -lt 30; $i++) {
+              $output = Get-Content -LiteralPath installed.log
+              if (($output -cmatch '^Runtime : .*build=portable$') -and ($output -ccontains 'Self-tests: PASS 8/8')) {
+                if (!($output -cmatch '^CPU Benchmark ')) {
+                  throw 'Missing benchmark header'
+                }
+                $output | Select-Object -First 2
+                return
+              }
+              Start-Sleep -Seconds 1
+            }
+            Get-Content -LiteralPath installed.log
+            throw 'Missing portable benchmark header or passing self-tests'
+          } finally {
+            if (!$process.HasExited) { Stop-Process -InputObject $process -ErrorAction SilentlyContinue }
+            $process.Dispose()
+          }
